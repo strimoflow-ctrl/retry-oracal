@@ -111,24 +111,59 @@ def server_exists(compute, tenancy):
     return any(i.lifecycle_state not in ("TERMINATING", "TERMINATED") for i in items)
 
 
+def find_active_apply_job(rm, stack_id):
+    resp = rm.list_jobs(stack_id=stack_id, limit=5)
+    for j in (resp.data or []):
+        if getattr(j, "operation", None) == "APPLY" and j.lifecycle_state in ("ACCEPTED", "IN_PROGRESS"):
+            return j
+    return None
+
+
 def apply_stack(rm, stack_id):
     models = oci.resource_manager.models
-    job = rm.create_job(models.CreateJobDetails(
-        stack_id=stack_id,
-        job_operation_details=models.CreateApplyJobOperationDetails(
-            execution_plan_strategy="AUTO_APPROVED"),
-    )).data
+    job = find_active_apply_job(rm, stack_id)
+    if job is not None:
+        log("pehle se chal raha APPLY job track ho raha hai")
+    else:
+        job = rm.create_job(models.CreateJobDetails(
+            stack_id=stack_id,
+            job_operation_details=models.CreateApplyJobOperationDetails(
+                execution_plan_strategy="AUTO_APPROVED"),
+        )).data
     while job.lifecycle_state not in ("SUCCEEDED", "FAILED", "CANCELED"):
-        time.sleep(20)
+        time.sleep(30)
         job = rm.get_job(job.id).data
     if job.lifecycle_state != "FAILED":
         return job.lifecycle_state
-    text = rm.get_job_logs_content(job.id).data or ""
+    time.sleep(2)
+    try:
+        text = rm.get_job_logs_content(job.id).data or ""
+    except oci.exceptions.ServiceError as e:
+        if e.status == 429:
+            return "FAILED (rate-limited reading logs, Oracle Console dekhein)"
+        raise
     if isinstance(text, bytes):
         text = text.decode("utf-8", "ignore")
     if "Out of host capacity" in text or "Out of capacity" in text:
         return "Out of capacity, baad me phir try hoga"
     return "FAILED (dusri wajah), Oracle Console me Jobs ke logs dekhein"
+
+
+def make_clients():
+    config = {
+        "user": env("OCI_USER_OCID"),
+        "tenancy": env("OCI_TENANCY_OCID"),
+        "fingerprint": env("OCI_FINGERPRINT"),
+        "region": env("OCI_REGION"),
+        "key_file": resolve_key_file(),
+    }
+    retry = getattr(oci.retry, "DEFAULT_RETRY_STRATEGY", None)
+    kw = {"retry_strategy": retry} if retry is not None else {}
+    return (
+        config,
+        oci.core.ComputeClient(config, **kw),
+        oci.resource_manager.ResourceManagerClient(config, **kw),
+    )
 
 
 def worker():
@@ -139,20 +174,16 @@ def worker():
         f"Har {INTERVAL // 60} min me {SERVER_NAME} check hoga."
     )
     last_alert_error = None
+    consecutive_429 = 0
+    clients = None
     while True:
         t0 = time.time()
         with state_lock:
             next_check_ts = None
         try:
-            config = {
-                "user": env("OCI_USER_OCID"),
-                "tenancy": env("OCI_TENANCY_OCID"),
-                "fingerprint": env("OCI_FINGERPRINT"),
-                "region": env("OCI_REGION"),
-                "key_file": resolve_key_file(),
-            }
-            compute = oci.core.ComputeClient(config)
-            rm = oci.resource_manager.ResourceManagerClient(config)
+            if clients is None:
+                clients = make_clients()
+            config, compute, rm = clients
             if server_exists(compute, config["tenancy"]):
                 msg = "SERVER BAN GAYA! Console me Compute > Instances dekhein"
                 record_attempt(msg, time.time() - t0)
@@ -164,6 +195,7 @@ def worker():
                 return
             log("stack apply ho raha hai")
             res = apply_stack(rm, env("STACK_ID"))
+            consecutive_429 = 0
             record_attempt(res, time.time() - t0)
             log(res)
             if res == "SUCCEEDED":
@@ -176,6 +208,7 @@ def worker():
                 last_alert_error = res
                 notify_telegram(f"⚠️ Oracle Retry Alert: {res}")
         except KeyError as e:
+            clients = None
             err = f"ENV missing: {e}"
             record_attempt(err, time.time() - t0)
             log(err)
@@ -183,13 +216,23 @@ def worker():
                 last_alert_error = err
                 notify_telegram(f"⚠️ Oracle Retry Error: {err}")
         except oci.exceptions.ServiceError as e:
-            err = f"Oracle error {e.status} {e.code}: {e.message}"
-            record_attempt(err, time.time() - t0)
-            log(err)
-            if err != last_alert_error:
-                last_alert_error = err
-                notify_telegram(f"⚠️ {err}")
+            if e.status == 429:
+                consecutive_429 += 1
+                err = "Oracle rate-limit (429 TooManyRequests) — is check me apply nahi ho paya, next cycle me retry hoga"
+                record_attempt(err, time.time() - t0)
+                log(err)
+                if consecutive_429 == 3:
+                    notify_telegram(f"⚠️ Lagatar 3 baar Oracle 429 rate-limit aaya hai ({e.message})")
+            else:
+                clients = None
+                err = f"Oracle error {e.status} {e.code}: {e.message}"
+                record_attempt(err, time.time() - t0)
+                log(err)
+                if err != last_alert_error:
+                    last_alert_error = err
+                    notify_telegram(f"⚠️ {err}")
         except Exception as e:
+            clients = None
             err = f"error: {e}"
             record_attempt(err, time.time() - t0)
             log(err)
